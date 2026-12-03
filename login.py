@@ -276,40 +276,78 @@ def step1_address_allowed(address):
     )
 
 
-def post_r(url, data, cookies=None, headers=None):
-    """Helper function to make POST requests."""
+# Cloudflare in front of msu.io sometimes answers a call from a datacenter IP
+# (such as Railway's) with a challenge page (403, `cf-mitigated: challenge`)
+# instead of the API reply. Such a call never reached msu.io, so sending it
+# again is safe even for calls that spend a nonce or a one-time code. Nothing
+# else is retried: a timeout or a 5xx may already have been processed upstream.
+# Retries are few and spaced out, because a burst of calls makes Cloudflare
+# challenge more of them.
+CHALLENGE_RETRY_DELAYS = (0.4, 1.0)
+# Bound at import so tests can stub it (they replace `login.time` with a clock).
+_sleep = time.sleep
+_ADDRESS_IN_PATH_RE = re.compile(r"0x[0-9a-fA-F]{40}")
+
+
+def _endpoint_label(url):
+    """The path of an outbound URL for logs: no query, wallet address masked."""
+    return _ADDRESS_IN_PATH_RE.sub("{address}", urlparse(url).path)
+
+
+def _is_edge_challenge(response):
+    return response.headers.get("cf-mitigated", "").strip().lower() == "challenge"
+
+
+def _upstream(send, url, cookies, headers, **kwargs):
+    """Make one msu.io call with `send` (requests.post or requests.get).
+    Returns (json, cookies, status), or (None, None, None) when there is no
+    usable JSON reply."""
+    merged_headers = dict(DEFAULT_HEADERS)
+    if headers:
+        merged_headers.update(headers)
+    label = _endpoint_label(url)
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            response = send(
+                url, cookies=cookies, headers=merged_headers,
+                timeout=10, allow_redirects=False, **kwargs,
+            )
+        except Exception as e:
+            # Log type only — exception args may echo URL fragments back to
+            # caller-supplied input. Don't include {e} verbatim.
+            logger.warning("outbound request failed: %s (%s)", type(e).__name__, label)
+            return None, None, None
+        if not _is_edge_challenge(response):
+            break
+        if attempt > len(CHALLENGE_RETRY_DELAYS):
+            logger.warning("outbound request challenged by Cloudflare, giving up "
+                           "after %d attempts (%s)", attempt, label)
+            return None, None, None
+        logger.info("outbound request challenged by Cloudflare, retrying "
+                    "(%s, attempt %d)", label, attempt)
+        _sleep(CHALLENGE_RETRY_DELAYS[attempt - 1])
+    status = response.status_code
     try:
-        merged_headers = dict(DEFAULT_HEADERS)
-        if headers:
-            merged_headers.update(headers)
-        response = requests.post(
-            url, json=data, cookies=cookies, headers=merged_headers,
-            timeout=10, allow_redirects=False,
-        )
-        return response.json(), response.cookies.get_dict(), response.status_code
+        parsed = response.json()
     except Exception as e:
-        # Log type only — exception args may echo URL fragments back to
-        # caller-supplied input. Don't include {e} verbatim.
-        logger.warning("outbound request failed: %s", type(e).__name__)
+        logger.warning("outbound request failed: %s (%s, HTTP %s)",
+                       type(e).__name__, label, status)
         return None, None, None
+    if attempt > 1:
+        logger.info("outbound request passed on attempt %d (%s)", attempt, label)
+    return parsed, response.cookies.get_dict(), status
+
+
+def post_r(url, data, cookies=None, headers=None):
+    """POST `data` as JSON to msu.io. See _upstream()."""
+    return _upstream(requests.post, url, cookies, headers, json=data)
 
 
 def get_r(url, cookies=None, headers=None):
-    """Helper function to make GET requests."""
-    try:
-        merged_headers = dict(DEFAULT_HEADERS)
-        if headers:
-            merged_headers.update(headers)
-        response = requests.get(
-            url, cookies=cookies, headers=merged_headers,
-            timeout=10, allow_redirects=False,
-        )
-        return response.json(), response.cookies.get_dict(), response.status_code
-    except Exception as e:
-        # Log type only — exception args may echo URL fragments back to
-        # caller-supplied input. Don't include {e} verbatim.
-        logger.warning("outbound request failed: %s", type(e).__name__)
-        return None, None, None
+    """GET from msu.io. See _upstream()."""
+    return _upstream(requests.get, url, cookies, headers)
 
 
 def merge_cookies(old_cookies, new_cookies):
@@ -376,6 +414,26 @@ def extract_error_message(result, status_code=None):
     if isinstance(status_code, int):
         return f"HTTP {status_code}"
     return "Unknown error"
+
+
+_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9_]{1,80}")
+
+
+def upstream_error_codes(result):
+    """The enum parts of an MSU error reply (detail codes and the numeric
+    code), safe to log. The free-text message is left out, since it could
+    echo request input."""
+    if not isinstance(result, dict):
+        return "no-json"
+    codes = []
+    for detail in result.get("details") or []:
+        if isinstance(detail, dict):
+            code = str(detail.get("code", ""))
+            if _ERROR_CODE_RE.fullmatch(code):
+                codes.append(code)
+    if isinstance(result.get("code"), int):
+        codes.append(f"code {result['code']}")
+    return " | ".join(codes) or "-"
 
 
 def is_error_result(result, status_code):
@@ -678,6 +736,8 @@ def launch():
             pre_cookies = merge_cookies(pre_cookies, message_cookies)
 
             if not (result and "message" in result):
+                reason = upstream_error_codes(result)
+                logger.warning("web message refused: %s", reason)
                 return jsonify({"success": False, "error": "Failed to get message"}), 400
 
             # Fill in the reserved session and bind it to the address. The
@@ -864,6 +924,8 @@ def launch():
                     return session_gone()
                 return jsonify({"success": True, "message": result["message"]})
             else:
+                reason = upstream_error_codes(result)
+                logger.warning("game message refused: %s", reason)
                 return jsonify({"success": False, "error": "Failed to get game message"}), 400
 
         # Step 4: web to game token and generate launch command
@@ -956,7 +1018,7 @@ def launch():
                 headers["Authorization"] = f"Bearer {auth_jwt}"
 
             request_data = {"signature": signature2}
-            result, cookies, _ = post_r(
+            result, cookies, webtogame_status = post_r(
                 WEBTOGAME_URL, request_data, user_cookies, headers=headers or None
             )
 
@@ -969,7 +1031,7 @@ def launch():
                 if alt_auth and alt_auth != auth_jwt:
                     auth_jwt = alt_auth
                     headers = {"Authorization": f"Bearer {auth_jwt}"}
-                    result, cookies, _ = post_r(
+                    result, cookies, webtogame_status = post_r(
                         WEBTOGAME_URL, request_data, user_cookies, headers=headers
                     )
 
@@ -1013,6 +1075,8 @@ def launch():
                 })
             else:
                 error_msg = extract_error_message(result)
+                reason = upstream_error_codes(result)
+                logger.warning("webtogame refused: HTTP %s, %s", webtogame_status, reason)
                 return jsonify({"success": False, "error": f"Failed to get game token: {error_msg}"}), 400
 
         else:
